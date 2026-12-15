@@ -588,6 +588,13 @@
 		"exclusionGroups": ["work"]
 	},
 	{
+		"app": "ImageMagick",
+		"presence_command": "command -v magick >/dev/null 2>&1 || command -v convert >/dev/null 2>&1",
+		"package": "imagemagick",
+		"desc": "Software suite for creating and manipulating images",
+		"exclusionGroups": ["work"]
+	},
+	{
 		"app": "gifsicle",
 		"binary": "gifsicle",
 		"package": "gifsicle",

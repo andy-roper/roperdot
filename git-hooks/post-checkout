@@ -1,30 +1,42 @@
 #!/usr/bin/env bash
 # post-checkout hook: records parent branch in .git/branch-meta on branch creation
 # Arguments: <prev-head> <new-head> <branch-checkout-flag>
- 
-prev_head=$1
-new_head=$2
+
 branch_checkout=$3
- 
+
 # Only care about branch checkouts, not file checkouts
 [[ "$branch_checkout" != "1" ]] && exit 0
- 
-# Only care about branch creation (HEAD didn't move)
-[[ "$prev_head" != "$new_head" ]] && exit 0
- 
-new_branch=$(git rev-parse --abbrev-ref HEAD)
-if [[ "$new_branch" =~ (^|[-_])(master|main)$ || "$new_branch" =~ ^(master|main)$ ]]; then
-    exit 0
+
+# Must be on a branch (not detached)
+new_branch=$(git symbolic-ref --short -q HEAD) || exit 0
+
+# Only care about branch creation: a newly created branch has exactly one
+# reflog entry, "branch: Created from <start-point>". This also skips
+# switching to an existing branch that happens to be on the same commit.
+reflog=$(git reflog show --format=%gs "refs/heads/${new_branch}" -- 2>/dev/null)
+[[ $(printf '%s\n' "$reflog" | grep -c .) -eq 1 ]] || exit 0
+[[ "$reflog" == "branch: Created from "* ]] || exit 0
+start_point=${reflog#branch: Created from }
+
+if [[ "$start_point" == "HEAD" ]]; then
+    # Created from the current branch (checkout -b / switch -c with no start point)
+    parent=$(git rev-parse --abbrev-ref '@{-1}' 2>/dev/null)
+elif git show-ref --verify --quiet "refs/remotes/${start_point}"; then
+    # Created from a remote branch, e.g. origin/master -> master
+    parent=${start_point#*/}
+else
+    parent=$start_point
 fi
- 
-prev_branch=$(git rev-parse --abbrev-ref @{-1} 2>/dev/null)
- 
-# Don't record if parent couldn't be determined
-[[ -z "$prev_branch" || "$prev_branch" == "undefined" ]] && exit 0
- 
+
+# Parent must be a real branch, and not the branch itself (e.g. checking out
+# origin/foo as a new local tracking branch foo)
+[[ -z "$parent" || "$parent" == "$new_branch" ]] && exit 0
+git show-ref --verify --quiet "refs/heads/${parent}" ||
+    git show-ref --verify --quiet "refs/remotes/origin/${parent}" || exit 0
+
 meta_file="$(git rev-parse --git-dir)/branch-meta"
- 
-# Only write if no existing entry for this branch
-if ! grep -q "^${new_branch}=" "$meta_file" 2>/dev/null; then
-    echo "${new_branch}=${prev_branch}" >> "$meta_file"
+
+# Only write if no existing entry for this branch (exact match, no regex)
+if ! awk -v b="$new_branch" 'index($0, b "=") == 1 { found = 1; exit } END { exit !found }' "$meta_file" 2>/dev/null; then
+    echo "${new_branch}=${parent}" >> "$meta_file"
 fi

@@ -65,39 +65,77 @@ get_current_branch() {
     git rev-parse --abbrev-ref HEAD
 }
 
-# Get parent branch (the branch this branch was created from)
+# Path to the branch-meta file that records each branch's parent
+get_meta_file() {
+    echo "$(git rev-parse --git-dir)/branch-meta"
+}
+
+# Look up the recorded parent of a branch in branch-meta (exact match, no regex)
+get_meta_parent() {
+    local meta_file=$(get_meta_file)
+    [[ -f "$meta_file" ]] || return 0
+    awk -v b="$1" 'index($0, b "=") == 1 { print substr($0, length(b) + 2); exit }' "$meta_file"
+}
+
+# Record (or replace) the parent of a branch in branch-meta
+set_meta_parent() {
+    local branch="$1" parent="$2"
+    local meta_file=$(get_meta_file)
+    local tmp="${meta_file}.tmp.$$"
+    if [[ -f "$meta_file" ]]; then
+        awk -v b="$branch" 'index($0, b "=") != 1' "$meta_file" > "$tmp" || { rm -f "$tmp"; return 1; }
+    else
+        : > "$tmp"
+    fi
+    echo "${branch}=${parent}" >> "$tmp" && mv "$tmp" "$meta_file"
+}
+
+# True if a branch exists locally or on origin
+branch_exists() {
+    git show-ref --verify --quiet "refs/heads/$1" ||
+        git show-ref --verify --quiet "refs/remotes/origin/$1"
+}
+
+# Get parent branch (the branch this branch was created from).
+# Uses the branch-meta entry when present; otherwise asks once and records
+# the answer so later operations don't ask again.
 get_parent_branch() {
-    local current_branch=${1:-$(git rev-parse --abbrev-ref HEAD)}
-    local well_known="main master develop dev trunk"
+    local current_branch=${1:-$(get_current_branch)}
 
-    # Strategy 1: branch-meta lookup
-    local meta_file="$(git rev-parse --git-dir)/branch-meta"
-    local meta_parent=$(grep "^${current_branch}=" "$meta_file" 2>/dev/null | cut -d= -f2)
-    # Validate it still exists as a local branch
-    if [[ -n "$meta_parent" ]] && ! git show-ref --verify --quiet "refs/heads/${meta_parent}"; then
-        meta_parent=""
+    local meta_parent=$(get_meta_parent "$current_branch")
+    if [[ -n "$meta_parent" ]]; then
+        if branch_exists "$meta_parent"; then
+            echo "$meta_parent"
+            return 0
+        fi
+        echo "Recorded parent '$meta_parent' of '$current_branch' no longer exists" >&2
     fi
 
-    # Build remaining branch list: well-known first, then alpha, excluding current and meta_parent
-    local all_branches=$(git branch --format='%(refname:short)' | grep -v "^${current_branch}$")
-    [[ -n "$meta_parent" ]] && all_branches=$(echo "$all_branches" | grep -v "^${meta_parent}$")
-
-	local wk_branches=$(echo "$all_branches" | grep -iE "^(main|master|develop|dev|trunk)$|master" | sort)
-	local other_branches=$(echo "$all_branches" | grep -ivE "^(main|master|develop|dev|trunk)$|master" | sort)
-
-    local branch_list=$(printf "%s\n%s\n%s" "$meta_parent" "$wk_branches" "$other_branches" | grep -v '^$')
-
-    if [[ -z "$branch_list" ]]; then
-        echo "$current_branch"
-        return
+    # Well-known branches first, then alphabetical, excluding the current branch
+    local all_branches=$(git branch --format='%(refname:short)' | grep -vxF "$current_branch")
+    if [[ -z "$all_branches" ]]; then
+        echo "No other branches to choose as parent of '$current_branch'" >&2
+        return 1
     fi
+    local wk_branches=$(echo "$all_branches" | grep -iE "^(main|master|develop|dev|trunk)$|master" | sort)
+    local other_branches=$(echo "$all_branches" | grep -ivE "^(main|master|develop|dev|trunk)$|master" | sort)
+    local branch_list=$(printf "%s\n%s" "$wk_branches" "$other_branches" | grep -v '^$')
 
+    local parent
     if command -v gum &>/dev/null; then
         local height=$(( LINES * 55 / 100 ))
-        echo "$branch_list" | gum choose --header "Select parent branch:" --height=$height
+        parent=$(echo "$branch_list" | gum choose --header "Select parent branch of $current_branch:" --height=$height)
     else
-        echo "$branch_list" | fzf --exact --prompt="Select parent branch > " --height=55% --reverse
+        parent=$(echo "$branch_list" | fzf --exact --prompt="Select parent branch of $current_branch > " --height=55% --reverse)
     fi
+    [[ -z "$parent" ]] && return 1
+
+    if set_meta_parent "$current_branch" "$parent"; then
+        echo "Recorded '$parent' as parent of '$current_branch' in branch-meta" >&2
+    else
+        echo "Warning: could not record parent in branch-meta" >&2
+    fi
+    echo "$parent"
 }
 
 get_default_branch() {
@@ -462,6 +500,93 @@ action_switch_branch() {
     echo "git checkout $selected_branch && git fetch --all --quiet"
 }
 
+# Fetch for "Check out remote branch". On failure, warns and carries on with the
+# branches from the last successful fetch. If the failure is git's
+# case-insensitive-filesystem error, offers to migrate the repo to reftable.
+fetch_for_remote_checkout() {
+    local fetch_err
+    fetch_err=$(git fetch origin --prune --quiet 2>&1) && return 0
+
+    if ! grep -q "case-insensitive filesystem" <<< "$fetch_err"; then
+        echo "$fetch_err" >&2
+        echo "Warning: fetch from origin failed; showing branches from the last successful fetch" >&2
+        return 0
+    fi
+
+    cat >&2 <<'EOF'
+
+The remote has branches whose names differ only by case, which this
+filesystem can't store side by side, so the fetch failed.
+
+Git can switch this repository to the 'reftable' format, which stores refs in
+a single file and avoids the problem. Note that tools which read the
+repository without the git command (some shell prompts and IDEs) may not
+support reftable.
+
+Alternatively, skip and run fix-case-refs.sh to exclude the duplicate
+spellings from fetches instead.
+
+EOF
+
+    local choice
+    if command -v gum &>/dev/null; then
+        choice=$(gum choose --header="How do you want to handle this?" \
+            "Migrate to reftable and retry" \
+            "Skip (use the last fetched branch list)")
+    else
+        choice=$(printf '%s\n' "Migrate to reftable and retry" "Skip (use the last fetched branch list)" | \
+            fzf --prompt="How do you want to handle this? > " --height=55% --reverse)
+    fi
+
+    if [[ "$choice" == "Migrate"* ]]; then
+        echo "Executing: git refs migrate --ref-format=reftable" >&2
+        if git refs migrate --ref-format=reftable >&2; then
+            echo "Migrated to reftable. Retrying fetch..." >&2
+            if ! git fetch origin --prune --quiet >&2; then
+                echo "Warning: fetch still failed; showing branches from the last successful fetch" >&2
+            fi
+        else
+            echo "Warning: migration failed; showing branches from the last successful fetch" >&2
+        fi
+    else
+        echo "Skipped; showing branches from the last successful fetch" >&2
+    fi
+    return 0
+}
+
+# Action: Check out a branch that exists on origin but not locally
+action_checkout_remote_branch() {
+    echo "Fetching from origin..." >&2
+    fetch_for_remote_checkout
+
+    # Remote branches, excluding HEAD, release/* and ones already checked out locally
+    local local_branches=$(git for-each-ref --format='%(refname:lstrip=2)' refs/heads)
+    local branches=$(git for-each-ref --format='%(refname:lstrip=3)' refs/remotes/origin | \
+        grep -vxF HEAD | grep -v '^release/' | \
+        grep -vxF -f <(printf '%s\n' "$local_branches") | sort -f)
+
+    if [[ -z "$branches" ]]; then
+        echo "No remote branches to check out" >&2
+        return 1
+    fi
+
+    local selected_branch
+    if command -v gum &>/dev/null; then
+        local height=$(( LINES * 55 / 100 ))
+        selected_branch=$(echo "$branches" | gum filter --placeholder="Check out remote branch > " --height=$height)
+    else
+        selected_branch=$(echo "$branches" | fzf --exact --prompt="Check out remote branch > " --height=55% --reverse)
+    fi
+
+    if [[ -z "$selected_branch" ]]; then
+        echo "No branch selected" >&2
+        return 1
+    fi
+
+    echo "Note: you'll be asked for the parent branch the first time an operation needs it." >&2
+    echo "git checkout --track $(printf '%q' "origin/$selected_branch")"
+}
+
 # Action: Amend last commit
 action_amend_commit() {
     # Check if there are any commits
@@ -521,6 +646,139 @@ EOF
             echo "git commit --amend -m \"$new_message\""
             ;;
     esac
+}
+
+# Action: Squash commits on the current branch into a selected commit
+action_squash_commits() {
+    local current_branch=$(get_current_branch)
+
+    # Uncommitted changes can be rolled into the squash. If not included,
+    # staged changes must be refused since reset --soft would fold them in.
+    local include_changes=0
+    if [[ -n "$(git status --porcelain)" ]]; then
+        if ask_yn_n "Include uncommitted changes in the squash"; then
+            include_changes=1
+            check_ignored_files || return 1
+        elif ! git diff --cached --quiet; then
+            echo "Error: You have staged changes that would be folded into the squash." >&2
+            echo "Commit or unstage them first, or choose to include them." >&2
+            return 1
+        fi
+    fi
+
+    local parent_branch=$(get_parent_branch)
+    if [[ -z "$parent_branch" ]]; then
+        echo "No parent branch selected" >&2
+        return 1
+    fi
+
+    # Only offer commits made on this branch since it forked from its parent
+    local parent_ref="origin/$parent_branch"
+    git rev-parse --verify -q "${parent_ref}^{commit}" >/dev/null || parent_ref="$parent_branch"
+    local base
+    if ! base=$(git merge-base "$parent_ref" HEAD 2>/dev/null); then
+        echo "Error: $current_branch has no common ancestor with $parent_branch" >&2
+        return 1
+    fi
+
+    local log_output
+    log_output=$(git log --abbrev=7 --format='%h  %ad  %s' --date=format:'%Y-%m-%d %H:%M' "${base}..HEAD")
+    # Need a commit to squash into, plus something newer (a commit or included changes)
+    local min_commits=$(( include_changes ? 1 : 2 ))
+    if [[ $(echo "$log_output" | grep -c .) -lt $min_commits ]]; then
+        echo "Nothing to squash: $current_branch has too few commits since it forked from $parent_branch" >&2
+        return 1
+    fi
+
+    local selected
+    if command -v gum &>/dev/null; then
+        local height=$(( LINES * 55 / 100 ))
+        selected=$(echo "$log_output" | gum filter --no-fuzzy --placeholder="Select commit to squash newer commits into > " --height=$height)
+    else
+        selected=$(echo "$log_output" | fzf --exact --no-sort --reverse --height=55% \
+            --prompt="Select commit to squash newer commits into > " \
+            --preview="git show --stat --color=always {1}" --preview-window=right:50%)
+    fi
+
+    if [[ -z "$selected" ]]; then
+        echo "No commit selected" >&2
+        return 1
+    fi
+
+    local target=$(echo "$selected" | awk '{print $1}')
+    local target_full=$(git rev-parse "$target")
+    local target_subject=$(git log -1 --format=%s "$target_full")
+    local n=$(git rev-list --count "${target_full}..HEAD")
+
+    if (( n == 0 && ! include_changes )); then
+        echo "Nothing to squash: $target is the newest commit" >&2
+        return 1
+    fi
+
+    # Squashing across a merge would flatten the parent's changes into this branch
+    if [[ -n "$(git rev-list --merges -n 1 "${target_full}..HEAD")" || \
+          -n "$(git rev-list --merges -n 1 --no-walk "$target_full")" ]]; then
+        echo "Error: There is a merge commit in that range. Rebase from $parent_branch first, then squash." >&2
+        return 1
+    fi
+
+    # Message: keep the target's, or write a new one (branch prefix added)
+    local choice
+    if command -v gum &>/dev/null; then
+        local height=$(( LINES * 55 / 100 ))
+        choice=$(gum choose --header="Commit message for the squashed commit:" --height=$height \
+            "Keep message: $target_subject" \
+            "Write a new message")
+    else
+        choice=$(printf '%s\n' "Keep message: $target_subject" "Write a new message" | \
+            fzf --prompt="Commit message for the squashed commit > " --height=55% --reverse)
+    fi
+
+    local msg_opt
+    case "$choice" in
+        "Keep message"*)
+            msg_opt="--no-edit"
+            ;;
+        "Write a new message")
+            echo "Note: \"$current_branch: \" will be prepended to your message automatically." >&2
+            local message
+            message=$(get_commit_message "$current_branch") || return 1
+            if [[ "$message" == "${current_branch}: " ]]; then
+                echo "Error: Empty commit message" >&2
+                return 1
+            fi
+            msg_opt="-m $(printf '%q' "$message")"
+            ;;
+        *)
+            echo "No option selected" >&2
+            return 1
+            ;;
+    esac
+
+    # Rewriting a pushed commit needs a force push
+    local push_cmd force_note=""
+    if has_upstream; then
+        push_cmd="git push --force-with-lease"
+        if git merge-base --is-ancestor "$target_full" '@{u}'; then
+            force_note=" (already pushed: will force-push with --force-with-lease)"
+        fi
+    else
+        push_cmd="git push -u origin \"$current_branch\""
+    fi
+
+    local what="$n commit(s)" add_cmd=""
+    if (( include_changes )); then
+        (( n > 0 )) && what+=" plus uncommitted changes" || what="uncommitted changes"
+        add_cmd="git add -A && "
+    fi
+    echo "Squashing $what into $target \"$target_subject\"${force_note}" >&2
+    ask_yn_n "Proceed with squash" || return 1
+
+    local old_head=$(git rev-parse HEAD)
+    local undo="git reset --soft $old_head"
+    has_upstream && undo+=" && git push --force-with-lease"
+
+    echo "${add_cmd}git reset --soft $target_full && git commit --amend $msg_opt && echo \"To undo: $undo\" && $push_cmd"
 }
 
 # Action: Stash changes
@@ -911,6 +1169,15 @@ action_diff_vs_parent() {
         echo "Error: Cannot diff against same branch" >&2
         return 1
     fi
+
+    # Fork point between this branch and its parent
+    local parent_ref="origin/$parent_branch"
+    git rev-parse --verify -q "${parent_ref}^{commit}" >/dev/null || parent_ref="$parent_branch"
+    local base
+    if ! base=$(git merge-base "$parent_ref" HEAD 2>/dev/null); then
+        echo "Error: $current_branch has no common ancestor with $parent_branch" >&2
+        return 1
+    fi
     
     # Prompt for diff type
     local choice
@@ -935,14 +1202,17 @@ EOF
     fi
     
     case "$choice" in
+        # Diff the working tree against the fork point, so only this branch's
+        # own changes show (not changes that came in from the parent),
+        # including uncommitted ones
         "Show full diff")
-            echo "git diff --color origin/$parent_branch | less -R"
+            echo "git diff --color $base | less -R"
             ;;
         "Show file list only")
-            echo "git diff --name-only origin/$parent_branch"
+            echo "{ git diff --name-only $base; git ls-files --others --exclude-standard | sed 's/\$/ (untracked)/'; }"
             ;;
         "Show diff stats")
-            echo "git diff --stat origin/$parent_branch"
+            echo "git diff --stat $base"
             ;;
     esac
 }
@@ -1227,7 +1497,7 @@ fi
 current_branch=$(get_current_branch)
 
 if [[ "$repo_root" == *"/roperdot"* ]]; then
-    admin_options="Squash commits
+    admin_options="Squash roperdot commits
 Force sync with remote"
 else
     admin_options=""
@@ -1248,12 +1518,14 @@ if command -v gum &>/dev/null; then
         "Diff file (local vs commit)"
     	"List branches"
         "Switch branches"
+        "Check out remote branch"
 		"Sync current directory (add, commit, push)"
 		"Commit and push current directory (commit, push)"
 		"Sync all changes (add, commit, push)"
 		"Sync selected changes (add, commit, push)"
 		"Commit and push all changes (commit, push)"
         "Amend last commit"
+        "Squash commits"
         "Cherry-pick commits"
         "Stash changes"
         "Apply/pop stash"
@@ -1291,12 +1563,14 @@ Git blame
 Diff file (local vs commit)
 List branches
 Switch branches
+Check out remote branch
 Sync current directory (add, commit, push)
 Commit and push current directory (commit, push)
 Sync all changes (add, commit, push)
 Sync selected changes (add, commit, push)
 Commit and push all changes (commit, push)
 Amend last commit
+Squash commits
 Cherry-pick commits
 Stash changes
 Apply/pop stash
@@ -1346,10 +1620,13 @@ case "$action" in
         command=$(action_diff_file)
         ;;
     "List branches"*)
-        command="git --no-pager branch -a"
+        command="git branch -a"
         ;;
     "Switch branches"*)
         command=$(action_switch_branch)
+        ;;
+    "Check out remote branch"*)
+        command=$(action_checkout_remote_branch)
         ;;
     "Sync current"*)
         command=$(action_push_current_dir)
@@ -1420,6 +1697,9 @@ case "$action" in
         fi
         ;;
     "Squash commits")
+        command=$(action_squash_commits)
+        ;;
+    "Squash roperdot commits")
 #		command="cd ~/roperdot && git add . && git commit -m \"Fix\" && git rebase -i HEAD~2 && git push --force-with-lease"
 		command="cd ~/roperdot && git add . && git commit --amend --no-edit && git push --force-with-lease"
 		;;

@@ -542,10 +542,10 @@
 	},
 	{
 		"app": "ImageMagick",
-		"binary": "imagemagick",
+		"binary": "magick",
 		"package": "imagemagick",
 		"list_prerequisite": "brew",
-		"desc": "Open-source suite for editing and manipulating images",
+		"desc": "Software suite for creating and manipulating images",
 		"exclusionGroups": ["work"]
 	},
 	{
