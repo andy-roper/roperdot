@@ -648,6 +648,57 @@ EOF
     esac
 }
 
+# Create a commit with the message and author of an existing one
+# Usage: copy_commit <commit> <tree> <parent> [commit-tree options]
+copy_commit() {
+    local commit="$1" tree="$2" parent="$3"
+    shift 3
+    git log -1 --format=%B "$commit" | \
+        GIT_AUTHOR_NAME="$(git log -1 --format=%an "$commit")" \
+        GIT_AUTHOR_EMAIL="$(git log -1 --format=%ae "$commit")" \
+        GIT_AUTHOR_DATE="$(git log -1 --format=%ad --date=raw "$commit")" \
+        git commit-tree "$tree" -p "$parent" "$@"
+}
+
+# Rebase the current branch onto <base> without its merge commits, collapsing
+# <target> and everything newer into one commit. Works purely on git objects:
+# the branch, index and working tree aren't touched. Prints the new commit.
+# Only commits older than <target> are replayed; the final commit reuses HEAD's
+# exact contents, so conflicts already resolved in a merge aren't revisited.
+# Usage: linearize_for_squash <base> <target>
+linearize_for_squash() {
+    local base="$1" target="$2"
+    local tip="$base" sign="" commit result tree
+    [[ "$(git config --bool commit.gpgsign)" == "true" ]] && sign="-S"
+
+    for commit in $(git rev-list --reverse --topo-order --no-merges "${target}^@" "^$base"); do
+        # Requires git 2.40+ for --merge-base
+        result=$(git merge-tree --write-tree --name-only --no-messages \
+            --merge-base="${commit}^" "$tip" "$commit")
+        case $? in
+            0)  ;;
+            1)
+                echo "Error: Rebasing onto the merged parent conflicts at this commit:" >&2
+                git log -1 --abbrev=7 --format='  %h  %s' "$commit" >&2
+                echo "Conflicting files:" >&2
+                echo "$result" | tail -n +2 | sed 's/^/  /' >&2
+                echo "Nothing was changed. Squash into that commit or an older one to avoid the conflict." >&2
+                return 1
+                ;;
+            *)
+                echo "Error: Could not rebase past the merge commit (requires git 2.40 or later)" >&2
+                return 1
+                ;;
+        esac
+        tree=$(echo "$result" | head -n 1)
+        # Skip commits whose changes are already in the parent
+        [[ "$tree" == "$(git rev-parse "${tip}^{tree}")" ]] && continue
+        tip=$(copy_commit "$commit" "$tree" "$tip" $sign) || return 1
+    done
+
+    copy_commit "$target" "$(git rev-parse 'HEAD^{tree}')" "$tip" $sign
+}
+
 # Action: Squash commits on the current branch into a selected commit
 action_squash_commits() {
     local current_branch=$(get_current_branch)
@@ -682,7 +733,7 @@ action_squash_commits() {
     fi
 
     local log_output
-    log_output=$(git log --abbrev=7 --format='%h  %ad  %s' --date=format:'%Y-%m-%d %H:%M' "${base}..HEAD")
+    log_output=$(git log --no-merges --abbrev=7 --format='%h  %ad  %s' --date=format:'%Y-%m-%d %H:%M' "${base}..HEAD")
     # Need a commit to squash into, plus something newer (a commit or included changes)
     local min_commits=$(( include_changes ? 1 : 2 ))
     if [[ $(echo "$log_output" | grep -c .) -lt $min_commits ]]; then
@@ -708,18 +759,21 @@ action_squash_commits() {
     local target=$(echo "$selected" | awk '{print $1}')
     local target_full=$(git rev-parse "$target")
     local target_subject=$(git log -1 --format=%s "$target_full")
-    local n=$(git rev-list --count "${target_full}..HEAD")
+    # Only this branch's own commits count, not ones merged in from the parent
+    local n=$(git rev-list --count --no-merges "${target_full}..HEAD" "^$base")
 
     if (( n == 0 && ! include_changes )); then
         echo "Nothing to squash: $target is the newest commit" >&2
         return 1
     fi
 
-    # Squashing across a merge would flatten the parent's changes into this branch
-    if [[ -n "$(git rev-list --merges -n 1 "${target_full}..HEAD")" || \
-          -n "$(git rev-list --merges -n 1 --no-walk "$target_full")" ]]; then
-        echo "Error: There is a merge commit in that range. Rebase from $parent_branch first, then squash." >&2
-        return 1
+    # Squashing straight across a merge would flatten the parent's changes into
+    # this branch, so rebase onto the parent commit that was last merged in
+    local squash_onto="$target_full" rebased=0
+    if [[ -n "$(git rev-list --merges -n 1 "${target_full}..HEAD")" ]]; then
+        echo "Found a merge commit newer than $target; rebasing onto $parent_branch as part of the squash" >&2
+        squash_onto=$(linearize_for_squash "$base" "$target_full") || return 1
+        rebased=1
     fi
 
     # Message: keep the target's, or write a new one (branch prefix added)
@@ -759,7 +813,7 @@ action_squash_commits() {
     local push_cmd force_note=""
     if has_upstream; then
         push_cmd="git push --force-with-lease"
-        if git merge-base --is-ancestor "$target_full" '@{u}'; then
+        if ! git merge-base --is-ancestor '@{u}' "${squash_onto}^" 2>/dev/null; then
             force_note=" (already pushed: will force-push with --force-with-lease)"
         fi
     else
@@ -771,6 +825,11 @@ action_squash_commits() {
         (( n > 0 )) && what+=" plus uncommitted changes" || what="uncommitted changes"
         add_cmd="git add -A && "
     fi
+    if (( rebased )); then
+        echo "Commits being combined:" >&2
+        git log --no-merges --abbrev=7 --format='  %h  %s' "${target_full}..HEAD" "^$base" >&2
+        git log -1 --abbrev=7 --format='  %h  %s' "$target_full" >&2
+    fi
     echo "Squashing $what into $target \"$target_subject\"${force_note}" >&2
     ask_yn_n "Proceed with squash" || return 1
 
@@ -778,7 +837,7 @@ action_squash_commits() {
     local undo="git reset --soft $old_head"
     has_upstream && undo+=" && git push --force-with-lease"
 
-    echo "${add_cmd}git reset --soft $target_full && git commit --amend $msg_opt && echo \"To undo: $undo\" && $push_cmd"
+    echo "${add_cmd}git reset --soft $squash_onto && git commit --amend $msg_opt && echo \"To undo: $undo\" && $push_cmd"
 }
 
 # Action: Stash changes
@@ -1155,6 +1214,72 @@ EOF
     echo "diff -y --color=always -W \"\$(tput cols)\" <(git show ${ref}:\"$repo_file\") \"$file\" | less -R"
 }
 
+# Diff the working tree against a fork point, covering committed, uncommitted
+# and new (untracked, not ignored) files anywhere in the repo. New files are
+# marked intent-to-add in a temporary copy of the index so git diff can see
+# them without touching the real staging area.
+# Usage: gm_diff_vs_parent <base-commit> full|files|stats
+gm_diff_vs_parent() {
+    local base="$1" mode="$2"
+    local root=$(git rev-parse --show-toplevel)
+    local index_file=$(git rev-parse --git-path index)
+    local tmp_dir
+    tmp_dir=$(mktemp -d) || return 1
+    local tmp_index="$tmp_dir/index"
+
+    if [[ -f "$index_file" ]]; then
+        cp "$index_file" "$tmp_index"
+    else
+        GIT_INDEX_FILE="$tmp_index" git -C "$root" read-tree HEAD
+    fi
+    if ! GIT_INDEX_FILE="$tmp_index" git -C "$root" add -N . 2>"$tmp_dir/err"; then
+        cat "$tmp_dir/err" >&2
+        echo "Warning: some new files may be missing from this diff" >&2
+    fi
+
+    # names: every file that differs from the fork point, in diff order
+    # new/changed: the subset with changes that haven't been committed
+    GIT_INDEX_FILE="$tmp_index" git -C "$root" diff --name-status "$base" > "$tmp_dir/names"
+    GIT_INDEX_FILE="$tmp_index" git -C "$root" diff --no-renames --name-only --diff-filter=A HEAD > "$tmp_dir/new"
+    GIT_INDEX_FILE="$tmp_index" git -C "$root" diff --no-renames --name-only HEAD > "$tmp_dir/changed"
+
+    # Turn each entry into "name<tab>marker" (marker may be empty). Renames have
+    # two names and are shown as "old => new".
+    awk -F'\t' -v new="$tmp_dir/new" -v changed="$tmp_dir/changed" '
+        BEGIN {
+            while ((getline f < changed) > 0) mark[f] = "  [uncommitted]"
+            while ((getline f < new) > 0) mark[f] = "  [new, uncommitted]"
+        }
+        NF == 3 { print $2 " => " $3 "\t" (mark[$2] mark[$3] != "" ? "  [uncommitted]" : ""); next }
+        { print $2 "\t" mark[$2] }' "$tmp_dir/names" > "$tmp_dir/marked"
+
+    if [[ ! -s "$tmp_dir/names" ]]; then
+        echo "No differences"
+    else
+        # Stat lines and "diff --git" headers come out in the same order as
+        # the names, so the nth one gets the nth marker
+        local cols=$(tput cols 2>/dev/null)
+        case "$mode" in
+            full)
+                GIT_INDEX_FILE="$tmp_index" git -C "$root" diff --color "$base" | \
+                    awk -F'\t' -v marked="$tmp_dir/marked" '
+                        /^(\033\[[0-9;]*m)*diff --git / { getline line < marked; split(line, p, "\t"); print $0 p[2]; next }
+                        { print }' | less -R
+                ;;
+            files)
+                tr -d '\t' < "$tmp_dir/marked"
+                ;;
+            stats)
+                GIT_INDEX_FILE="$tmp_index" git -C "$root" diff --color --stat="$(( ${cols:-80} - 20 ))" "$base" | \
+                    awk -v marked="$tmp_dir/marked" '
+                        (getline line < marked) > 0 { split(line, p, "\t"); print $0 p[2]; next }
+                        { print }'
+                ;;
+        esac
+    fi
+    rm -rf "$tmp_dir"
+}
+
 # Action: Diff vs parent
 action_diff_vs_parent() {
     local current_branch=$(get_current_branch)
@@ -1201,19 +1326,12 @@ EOF
         return 1
     fi
     
+    # Diff against the fork point, so only this branch's own changes show
+    # (not changes that came in from the parent)
     case "$choice" in
-        # Diff the working tree against the fork point, so only this branch's
-        # own changes show (not changes that came in from the parent),
-        # including uncommitted ones
-        "Show full diff")
-            echo "git diff --color $base | less -R"
-            ;;
-        "Show file list only")
-            echo "{ git diff --name-only $base; git ls-files --others --exclude-standard | sed 's/\$/ (untracked)/'; }"
-            ;;
-        "Show diff stats")
-            echo "git diff --stat $base"
-            ;;
+        "Show full diff")      echo "gm_diff_vs_parent $base full" ;;
+        "Show file list only") echo "gm_diff_vs_parent $base files" ;;
+        "Show diff stats")     echo "gm_diff_vs_parent $base stats" ;;
     esac
 }
 
